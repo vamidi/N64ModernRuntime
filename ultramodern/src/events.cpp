@@ -13,6 +13,9 @@
 
 #include "ultramodern/ultra64.h"
 #include "ultramodern/ultramodern.hpp"
+
+// Records event-queue registrations for the stall diagnostics in scheduling.cpp.
+void scars_note_event_queue(int event_id, uint32_t mq);
 #include "ultramodern/extensions.h"
 
 #include "ultramodern/rsp.hpp"
@@ -149,6 +152,8 @@ ultramodern::renderer::ViRegs* ultramodern::renderer::get_vi_regs() {
 extern "C" void osSetEventMesg(RDRAM_ARG OSEvent event_id, PTR(OSMesgQueue) mq_, OSMesg msg) {
     std::lock_guard lock{ events_context.message_mutex };
 
+    SCARS_SCHED_TRACE("[ev] set event_id=%d mq=%08X msg=%08X\n", (int)event_id, (uint32_t)mq_, (uint32_t)msg);
+    scars_note_event_queue((int)event_id, (uint32_t)mq_);
     switch (event_id) {
         case OS_EVENT_SP:
             events_context.sp.msg = msg;
@@ -170,6 +175,8 @@ extern "C" void osSetEventMesg(RDRAM_ARG OSEvent event_id, PTR(OSMesgQueue) mq_,
 
 extern "C" void osViSetEvent(RDRAM_ARG PTR(OSMesgQueue) mq_, OSMesg msg, u32 retrace_count) {
     std::lock_guard lock{ events_context.message_mutex };
+    SCARS_SCHED_TRACE("[ev] vi event mq=%08X msg=%08X retrace=%u\n", (uint32_t)mq_, (uint32_t)msg, retrace_count);
+    scars_note_event_queue(7, (uint32_t)mq_);
     ViState* next_state = events_context.vi.get_next_state();
     next_state->mq = mq_;
     next_state->msg = msg;
@@ -262,12 +269,14 @@ void vi_thread_func() {
 
 void sp_complete() {
     uint8_t* rdram = events_context.rdram;
+    SCARS_SCHED_TRACE("[ev] sp_complete\n");
     std::lock_guard lock{ events_context.message_mutex };
     ultramodern::enqueue_external_message_src(events_context.sp.mq, events_context.sp.msg, false, ultramodern::EventMessageSource::Sp);
 }
 
 void dp_complete() {
     uint8_t* rdram = events_context.rdram;
+    SCARS_SCHED_TRACE("[ev] dp_complete\n");
     std::lock_guard lock{ events_context.message_mutex };
     ultramodern::enqueue_external_message_src(events_context.dp.mq, events_context.dp.msg, false, ultramodern::EventMessageSource::Dp);
 }

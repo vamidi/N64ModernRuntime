@@ -174,6 +174,20 @@ void set_callbacks(
 
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 
+// Runtime-gated tracing for scheduling stalls (SCARS_SCHED_TRACE=1). The
+// upstream debug_printf macro below is compiled out entirely, which leaves no
+// way to see why every thread ended up parked.
+namespace ultramodern { namespace detail {
+bool sched_trace_enabled();
+// Always record into an in-memory ring (cheap, timing-safe); print immediately
+// only when SCARS_SCHED_TRACE is set. The ring is what a stall dump reads, so a
+// race that only shows up in a fast run can still be inspected afterwards.
+void sched_record(const char* fmt, ...);
+void sched_dump_recent(const char* why);
+} }
+#include <cstdio>
+#define SCARS_SCHED_TRACE(...) ::ultramodern::detail::sched_record(__VA_ARGS__)
+
 #define debug_printf(...)
 //#define debug_printf(...) printf(__VA_ARGS__);
 

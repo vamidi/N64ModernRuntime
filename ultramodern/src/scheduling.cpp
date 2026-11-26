@@ -1,9 +1,120 @@
+#include <atomic>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+
 #include "ultramodern/ultramodern.hpp"
+
+namespace {
+struct SchedRecord {
+    std::atomic<uint32_t> next{0};
+    char lines[512][160];
+};
+SchedRecord sched_records;
+std::mutex sched_records_mutex;
+} // namespace
+
+void ultramodern::detail::sched_record(const char* fmt, ...) {
+    char buffer[160];
+    va_list args;
+    va_start(args, fmt);
+    std::vsnprintf(buffer, sizeof(buffer), fmt, args);
+    va_end(args);
+
+    static char last_line[160] = {};
+    static uint32_t repeats = 0;
+
+    {
+        std::lock_guard lock{sched_records_mutex};
+        // Coalesce identical consecutive lines: a stalled run produces thousands
+        // of "DROP full" messages, which would otherwise flush the whole window.
+        if (std::strcmp(last_line, buffer) == 0) {
+            repeats++;
+        }
+        else {
+            if (repeats != 0) {
+                const uint32_t slot = sched_records.next.fetch_add(1, std::memory_order_relaxed) % 512;
+                std::snprintf(sched_records.lines[slot], sizeof(sched_records.lines[slot]),
+                    "  (previous line repeated %u more times)\n", repeats);
+                repeats = 0;
+            }
+            const uint32_t slot = sched_records.next.fetch_add(1, std::memory_order_relaxed) % 512;
+            std::memcpy(sched_records.lines[slot], buffer, sizeof(buffer));
+            std::memcpy(last_line, buffer, sizeof(last_line));
+        }
+    }
+    if (sched_trace_enabled()) {
+        std::fputs(buffer, stderr);
+    }
+}
+
+void scars_dump_running_queue();
+
+// Event queues registered by the game (index = OS_EVENT_*), so a stall dump can
+// show whether a queue is full and whether anyone is even blocked on it.
+static uint32_t scars_ev_queues[32] = {};
+
+void scars_note_event_queue(int event_id, uint32_t mq) {
+    if (event_id >= 0 && event_id < 32) {
+        scars_ev_queues[event_id] = mq;
+    }
+}
+
+extern "C" uint8_t* scars_rdram_ptr();
+
+static void scars_dump_event_queues() {
+    static const char* names[32] = {
+        "SW1", "SW2", "CART", "COUNTER", "SP", "SI", "AI", "VI",
+        "PI", "DP", "CPU_BREAK", "SP_BREAK", "FAULT", "THREADSTATUS", "PRENMI"
+    };
+    std::fprintf(stderr, "[stall]   queue table: SP=%08X AI=%08X VI=%08X DP=%08X SI=%08X\n",
+        scars_ev_queues[4], scars_ev_queues[6], scars_ev_queues[7], scars_ev_queues[9], scars_ev_queues[5]);
+    for (int id = 0; id < 15; id++) {
+        const uint32_t addr = scars_ev_queues[id];
+        if (addr == 0) {
+            continue;
+        }
+        OSMesgQueue* mq = reinterpret_cast<OSMesgQueue*>(scars_rdram_ptr() + (addr & 0x1FFFFFFF));
+        int recv_waiters = 0;
+        for (PTR(OSThread) it = mq->blocked_on_recv; it != NULLPTR && recv_waiters < 32; recv_waiters++) {
+            it = reinterpret_cast<OSThread*>(scars_rdram_ptr() + (it & 0x1FFFFFFF))->next;
+        }
+        std::fprintf(stderr, "[stall]   queue %-12s %08X valid=%d/%d recv_waiters=%d\n",
+            names[id] != nullptr ? names[id] : "?", addr, mq->validCount, mq->msgCount, recv_waiters);
+    }
+}
+
+void scars_sched_dump_recent(const char* why) {
+    std::lock_guard lock{sched_records_mutex};
+    const uint32_t end = sched_records.next.load(std::memory_order_relaxed);
+    std::fprintf(stderr, "[stall] dumping last scheduling events (%s)\n", why);
+    for (uint32_t i = 0; i < 96; i++) {
+        const uint32_t slot = (end + 512 - 96 + i) % 512;
+        const char* line = sched_records.lines[slot];
+        if (line[0] != '\0') {
+            std::fputs("  ", stderr);
+            std::fputs(line, stderr);
+        }
+    }
+    scars_dump_running_queue();
+    scars_dump_event_queues();
+    std::fflush(stderr);
+}
+
+bool ultramodern::detail::sched_trace_enabled() {
+    static const bool enabled = [] {
+        const char* value = getenv("SCARS_SCHED_TRACE");
+        return value != nullptr && value[0] != '0';
+    }();
+    return enabled;
+}
 
 void ultramodern::schedule_running_thread(RDRAM_ARG PTR(OSThread) t_) {
     debug_printf("[Scheduling] Adding thread %d to the running queue\n", TO_PTR(OSThread, t_)->id);
     thread_queue_insert(PASS_RDRAM running_queue, t_);
     TO_PTR(OSThread, t_)->state = OSThreadState::QUEUED;
+    SCARS_SCHED_TRACE("[sched] queued T%d pri=%d\n", TO_PTR(OSThread, t_)->id, TO_PTR(OSThread, t_)->priority);
 }
 
 void swap_to_thread(RDRAM_ARG OSThread *to) {
@@ -12,6 +123,7 @@ void swap_to_thread(RDRAM_ARG OSThread *to) {
     ultramodern::thread_queue_insert(PASS_RDRAM ultramodern::running_queue, ultramodern::this_thread());
     TO_PTR(OSThread, ultramodern::this_thread())->state = OSThreadState::QUEUED;
     // Unpause the target thread and wait for this one to be unpaused.
+    SCARS_SCHED_TRACE("[sched] T%d -> T%d\n", TO_PTR(OSThread, ultramodern::this_thread())->id, to->id);
     ultramodern::resume_thread_and_wait(PASS_RDRAM to);
 }
 

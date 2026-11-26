@@ -160,7 +160,7 @@ void wait_for_resumed(RDRAM_ARG UltraThreadContext* thread_context) {
 }
 
 void resume_thread(OSThread* t) {
-    debug_printf("[Thread] Resuming execution of thread %d\n", t->id);
+    SCARS_SCHED_TRACE("[sched] resume T%d\n", t->id);
     t->context->running.signal();
 }
 
@@ -177,7 +177,7 @@ void run_next_thread(RDRAM_ARG1) {
         return;
     }
     OSThread* to_run = TO_PTR(OSThread, popped);
-    debug_printf("[Scheduling] Resuming execution of thread %d\n", to_run->id);
+    SCARS_SCHED_TRACE("[sched] run_next T%d\n", to_run->id);
     to_run->context->running.signal();
 }
 
@@ -194,6 +194,8 @@ void ultramodern::run_next_thread_and_wait(RDRAM_ARG1) {
     // guest thread runs again; the game can stall on the boot logo. Fixing it
     // properly needs the runtime to wake a blocked thread on delivery instead
     // of relying on a running thread to dispatch (see N64_PROJECT_STATE.md).
+    SCARS_SCHED_TRACE("[sched] T%d parking (rq=%s)\n", TO_PTR(OSThread, ultramodern::this_thread())->id,
+        ultramodern::thread_queue_empty(PASS_RDRAM ultramodern::running_queue) ? "empty" : "set");
     while (ultramodern::thread_queue_empty(PASS_RDRAM ultramodern::running_queue)) {
         ultramodern::wait_for_external_message(PASS_RDRAM1);
     }

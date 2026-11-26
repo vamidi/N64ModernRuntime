@@ -1,8 +1,30 @@
 #include <cassert>
+#include <cstdio>
 
 #include "ultramodern/ultramodern.hpp"
 
 static PTR(OSThread) running_queue_impl = NULLPTR;
+// Captured so the stall dump (which runs on a non-guest thread) can resolve
+// guest pointers. Every queue operation already carries it.
+static uint8_t* scars_rdram_for_dump = nullptr;
+
+// Stall diagnostics: the running queue holds threads that have been *scheduled*
+// but not yet signalled. If it is non-empty and every guest thread is parked,
+// nothing can ever dispatch them.
+extern "C" uint8_t* scars_rdram_ptr() {
+    return scars_rdram_for_dump;
+}
+
+void scars_dump_running_queue() {
+    std::fprintf(stderr, "[stall]   running queue:");
+    int guard = 0;
+    for (PTR(OSThread) it = running_queue_impl; it != NULLPTR && guard < 32; guard++) {
+        OSThread* t = reinterpret_cast<OSThread*>(scars_rdram_for_dump + it);
+        std::fprintf(stderr, " T%d(pri=%d,state=%d)", t->id, t->priority, (int)t->state);
+        it = t->next;
+    }
+    std::fprintf(stderr, "\n");
+}
 
 static PTR(OSThread)* queue_to_ptr(RDRAM_ARG PTR(PTR(OSThread)) queue) {
     if (queue == ultramodern::running_queue) {
@@ -12,6 +34,7 @@ static PTR(OSThread)* queue_to_ptr(RDRAM_ARG PTR(PTR(OSThread)) queue) {
 }
 
 void ultramodern::thread_queue_insert(RDRAM_ARG PTR(PTR(OSThread)) queue_, PTR(OSThread) toadd_) {
+    scars_rdram_for_dump = rdram;
     PTR(OSThread)* cur = queue_to_ptr(PASS_RDRAM queue_);
     OSThread* toadd = TO_PTR(OSThread, toadd_); 
     debug_printf("[Thread Queue] Inserting thread %d into queue 0x%08X\n", toadd->id, (uintptr_t)queue_);

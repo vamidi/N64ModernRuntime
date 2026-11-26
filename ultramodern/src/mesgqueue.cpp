@@ -1,4 +1,7 @@
+#include <atomic>
+#include <chrono>
 #include <bitset>
+#include <cstdio>
 #include <thread>
 
 #include "blockingconcurrentqueue.h"
@@ -14,6 +17,27 @@ struct QueuedMessage {
 };
 
 static moodycamel::BlockingConcurrentQueue<QueuedMessage> external_messages {};
+
+// Race probe: guest message-queue structures live in RDRAM and are mutated by
+// several native guest threads (a parked thread delivering an external message
+// runs concurrently with the thread that swapped to it). If two of them are
+// inside the delivery code at once, that is unsynchronised shared mutation.
+static std::atomic<int> scars_delivery_depth{0};
+static std::atomic<bool> scars_race_reported{false};
+
+namespace {
+struct ScarsDeliveryProbe {
+    const char* what;
+    explicit ScarsDeliveryProbe(const char* what_) : what(what_) {
+        if (scars_delivery_depth.fetch_add(1, std::memory_order_acq_rel) != 0) {
+            if (!scars_race_reported.exchange(true)) {
+                std::fprintf(stderr, "[race] concurrent delivery detected (%s)\n", what);
+            }
+        }
+    }
+    ~ScarsDeliveryProbe() { scars_delivery_depth.fetch_sub(1, std::memory_order_acq_rel); }
+};
+}
 std::bitset<32> requeue_enabled;
 
 void ultramodern::set_message_queue_control(const ultramodern::MessageQueueControl& mqc) {
@@ -32,6 +56,7 @@ void ultramodern::enqueue_external_message_src(PTR(OSMesgQueue) mq, OSMesg msg, 
 }
 
 void ultramodern::enqueue_external_message(PTR(OSMesgQueue) mq, OSMesg msg, bool jam, bool requeue_if_blocked) {
+    SCARS_SCHED_TRACE("[ext] enqueue mq=%08X msg=%08X src=manual\n", (uint32_t)mq, (uint32_t)msg);
     external_messages.enqueue({mq, msg, jam, requeue_if_blocked});
 }
 
@@ -39,6 +64,7 @@ bool do_send(RDRAM_ARG PTR(OSMesgQueue) mq_, OSMesg msg, bool jam, bool block);
 void dequeue_external_messages(RDRAM_ARG1);
 
 void dequeue_external_messages(RDRAM_ARG1) {
+    ScarsDeliveryProbe probe{"dequeue_external_messages"};
     QueuedMessage to_send;
     std::vector<QueuedMessage> requeued_messages{};
     while (external_messages.try_dequeue(to_send)) {
@@ -52,6 +78,7 @@ void dequeue_external_messages(RDRAM_ARG1) {
 }
 
 void ultramodern::wait_for_external_message(RDRAM_ARG1) {
+    ScarsDeliveryProbe probe{"wait_for_external_message"};
     QueuedMessage to_send;
     external_messages.wait_dequeue(to_send);
     if (!do_send(PASS_RDRAM to_send.mq, to_send.mesg, to_send.jam, false) && to_send.requeue_if_blocked) {
@@ -95,13 +122,26 @@ bool do_send(RDRAM_ARG PTR(OSMesgQueue) mq_, OSMesg msg, bool jam, bool block) {
     if (!block) {
         // If non-blocking, fail if the queue is full.
         if (MQ_IS_FULL(mq)) {
+            static std::atomic<uint64_t> drop_total{0};
+            const uint64_t drops = drop_total.fetch_add(1, std::memory_order_relaxed) + 1;
+            // A stalled run spins here millions of times per second (the message is
+            // re-queued and retried), so summary once a second, not per N drops.
+            static std::atomic<int64_t> last_summary_ms{0};
+            const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            int64_t previous = last_summary_ms.load(std::memory_order_relaxed);
+            if (now_ms - previous >= 1000 &&
+                last_summary_ms.compare_exchange_strong(previous, now_ms)) {
+                SCARS_SCHED_TRACE("[mq] drops total=%llu last-mq=%08X count=%d\n",
+                    (unsigned long long)drops, (uint32_t)mq_, MQ_GET_COUNT(mq));
+            }
             return false;
         }
     }
     else {
         // Otherwise, yield this thread until the queue has room.
         while (MQ_IS_FULL(mq)) {
-            debug_printf("[Message Queue] Thread %d is blocked on send\n", TO_PTR(OSThread, ultramodern::this_thread())->id);
+            SCARS_SCHED_TRACE("[mq] T%d park-send mq=%08X count=%d\n", TO_PTR(OSThread, ultramodern::this_thread())->id, (uint32_t)mq_, MQ_GET_COUNT(mq));
             dequeue_external_messages(PASS_RDRAM1);
             if (!MQ_IS_FULL(mq)) {
                 break;
@@ -126,13 +166,15 @@ bool do_send(RDRAM_ARG PTR(OSMesgQueue) mq_, OSMesg msg, bool jam, bool block) {
 
     // If any threads were blocked on receiving from this message queue, pop the first one and schedule it.
     PTR(PTR(OSThread)) blocked_queue = GET_MEMBER(OSMesgQueue, mq_, blocked_on_recv);
+    int woke = -1;
     if (!ultramodern::thread_queue_empty(PASS_RDRAM blocked_queue)) {
         PTR(OSThread) waiter = ultramodern::thread_queue_pop(PASS_RDRAM blocked_queue);
         if (waiter != NULLPTR) {
+            woke = TO_PTR(OSThread, waiter)->id;
             ultramodern::schedule_running_thread(PASS_RDRAM waiter);
         }
     }
-    
+    SCARS_SCHED_TRACE("[mq] deliver mq=%08X msg=%08X count=%d woke=%d\n", (uint32_t)mq_, (uint32_t)msg, MQ_GET_COUNT(mq), woke);
     return true;
 }
 
@@ -146,7 +188,7 @@ bool do_recv(RDRAM_ARG PTR(OSMesgQueue) mq_, PTR(OSMesg) msg_, bool block) {
     } else {
         // Otherwise, yield this thread in a loop until the queue is no longer full
         while (MQ_IS_EMPTY(mq)) {
-            debug_printf("[Message Queue] Thread %d is blocked on receive\n", TO_PTR(OSThread, ultramodern::this_thread())->id);
+            SCARS_SCHED_TRACE("[mq] T%d park-recv mq=%08X count=%d\n", TO_PTR(OSThread, ultramodern::this_thread())->id, (uint32_t)mq_, MQ_GET_COUNT(mq));
             // Deliver anything already queued by host threads (VI/AI/SP/...)
             // before parking. Without this a message can sit in the host queue
             // while every guest thread is blocked, which stalls the game.
@@ -159,6 +201,7 @@ bool do_recv(RDRAM_ARG PTR(OSMesgQueue) mq_, PTR(OSMesg) msg_, bool block) {
         }
     }
 
+    SCARS_SCHED_TRACE("[mq] recv mq=%08X count=%d(->%d) by T%d\n", (uint32_t)mq_, MQ_GET_COUNT(mq), MQ_GET_COUNT(mq) - 1, TO_PTR(OSThread, ultramodern::this_thread())->id);
     if (msg_ != NULLPTR) {
         *TO_PTR(OSMesg, msg_) = TO_PTR(OSMesg, mq->msg)[mq->first];
     }
