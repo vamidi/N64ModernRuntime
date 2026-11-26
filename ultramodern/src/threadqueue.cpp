@@ -42,6 +42,11 @@ void ultramodern::thread_queue_insert(RDRAM_ARG PTR(PTR(OSThread)) queue_, PTR(O
 PTR(OSThread) ultramodern::thread_queue_pop(RDRAM_ARG PTR(PTR(OSThread)) queue_) {
     PTR(OSThread)* queue = queue_to_ptr(PASS_RDRAM queue_);
     PTR(OSThread) ret = *queue;
+    // Popping an empty queue has to be a no-op: callers poll it (the idle loop
+    // runs whatever became runnable, which may legitimately be nothing).
+    if (ret == NULLPTR) {
+        return NULLPTR;
+    }
     *queue = TO_PTR(OSThread, ret)->next;
     TO_PTR(OSThread, ret)->queue = NULLPTR;
     debug_printf("[Thread Queue] Popped thread %d from queue 0x%08X\n", TO_PTR(OSThread, ret)->id, (uintptr_t)queue_);

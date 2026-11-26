@@ -44,8 +44,26 @@ bool recomp::rsp::run_task(uint8_t* rdram, const OSTask* task) {
         return false;
     }
 
-    // Load the OSTask into DMEM
-    memcpy(&dmem[0xFC0], task, sizeof(OSTask));
+    // Load the OSTask into DMEM, converting every address to its physical form
+    // the way libultra's osSpTaskLoad does. The guest's own task is left alone:
+    // games keep writing to it between load and start-go.
+    {
+        const OSTask_s& t = task->t;
+        const auto to_physical = [](int32_t address) -> int32_t {
+            return static_cast<int32_t>(static_cast<uint32_t>(address) & 0x1FFFFFFFu);
+        };
+        const int32_t words[16] = {
+            static_cast<int32_t>(t.type), static_cast<int32_t>(t.flags),
+            to_physical(t.ucode_boot), static_cast<int32_t>(t.ucode_boot_size),
+            to_physical(t.ucode), static_cast<int32_t>(t.ucode_size),
+            to_physical(t.ucode_data), static_cast<int32_t>(t.ucode_data_size),
+            to_physical(t.dram_stack), static_cast<int32_t>(t.dram_stack_size),
+            to_physical(t.output_buff), to_physical(t.output_buff_size),
+            to_physical(t.data_ptr), static_cast<int32_t>(t.data_size),
+            to_physical(t.yield_data_ptr), static_cast<int32_t>(t.yield_data_size),
+        };
+        memcpy(&dmem[0xFC0], words, sizeof(words));
+    }
 
     // Load the ucode data into DMEM. The size comes from the task: copying 0xF80
     // bytes regardless would spill into the audio ABI's I/O buffers at 0x360.

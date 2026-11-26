@@ -3,44 +3,18 @@
 #include <ultramodern/ultramodern.hpp>
 #include "recomp.h"
 
-// libultra's osSpTaskLoad converts every address in the OSTask to its physical
-// form (osVirtualToPhysical) because the RSP's DMA engine works in physical
-// addresses, and it does so on a *private* copy: the caller's OSTask is left
-// untouched (games reuse it). StartGo then starts that private copy, which is
-// why libultra's osSpTaskStartGo takes no argument.
-namespace {
-// Extended RDRAM, unused by the runtime (patch data lives at 0x80801000, the mod
-// heap starts at 0x81000000).
-constexpr int32_t kTaskBufferAddress = 0x80880000;
-}
-
 extern "C" void osSpTaskLoad_recomp(uint8_t* rdram, recomp_context* ctx) {
-    const OSTask* source = TO_PTR(OSTask, ctx->r4);
-    if (source == nullptr) {
-        return;
-    }
-    OSTask* task = TO_PTR(OSTask, kTaskBufferAddress);
-    *task = *source;
-
-    const auto to_physical = [](int32_t address) -> int32_t {
-        return static_cast<int32_t>(static_cast<uint32_t>(address) & 0x1FFFFFFFu);
-    };
-    task->t.ucode = to_physical(task->t.ucode);
-    task->t.ucode_data = to_physical(task->t.ucode_data);
-    task->t.dram_stack = to_physical(task->t.dram_stack);
-    task->t.output_buff = to_physical(task->t.output_buff);
-    task->t.output_buff_size = to_physical(task->t.output_buff_size);
-    task->t.data_ptr = to_physical(task->t.data_ptr);
-    task->t.yield_data_ptr = to_physical(task->t.yield_data_ptr);
+    // The address conversion libultra performs here is applied to the DMEM copy
+    // of the task in recomp::rsp::run_task instead, so the guest's OSTask is
+    // never modified (games keep updating it between load and start-go).
+    (void) rdram;
+    (void) ctx;
 }
 
 bool dump_frame = false;
 
 extern "C" void osSpTaskStartGo_recomp(uint8_t* rdram, recomp_context* ctx) {
-    (void) ctx;
-    // libultra starts the private, address-converted copy made by osSpTaskLoad,
-    // which is why its osSpTaskStartGo takes no argument.
-    OSTask* task = TO_PTR(OSTask, kTaskBufferAddress);
+    OSTask* task = TO_PTR(OSTask, ctx->r4);
     if (task->t.type == M_GFXTASK) {
         //printf("[sp] Gfx task: %08X\n", (uint32_t)ctx->r4);
     } else if (task->t.type == M_AUDTASK) {
@@ -62,7 +36,7 @@ extern "C" void osSpTaskStartGo_recomp(uint8_t* rdram, recomp_context* ctx) {
         dump_file.write(ram_unswapped.get(), ram_size);
         dump_frame = false;
     }
-    ultramodern::submit_rsp_task(rdram, kTaskBufferAddress);
+    ultramodern::submit_rsp_task(rdram, ctx->r4);
 }
 
 extern "C" void osSpTaskYield_recomp(uint8_t* rdram, recomp_context* ctx) {
