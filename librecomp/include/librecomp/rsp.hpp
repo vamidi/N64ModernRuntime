@@ -2,6 +2,8 @@
 #define __RSP_H__
 
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
 #include "rsp_vu.hpp"
 #include "recomp.h"
@@ -91,8 +93,34 @@ static inline void RSP_MEM_H_STORE(uint32_t offset, uint32_t addr, uint32_t val)
 
 #define SET_DMA_MEM(mem_addr) dma_mem_address = (mem_addr)
 #define SET_DMA_DRAM(dram_addr) dma_dram_address = (dram_addr)
-#define DO_DMA_READ(rd_len) dma_rdram_to_dmem(rdram, dma_mem_address, dma_dram_address, (rd_len))
-#define DO_DMA_WRITE(wr_len) dma_dmem_to_rdram(rdram, dma_mem_address, dma_dram_address, (wr_len))
+// SCARS_RSP_TRACE=1 logs every RSP DMA (development aid: a wrong address here is
+// the difference between "the ucode spins" and "the ucode reads a wild pointer").
+static inline bool scars_dma_trace_enabled() {
+    static const bool enabled = [] {
+        const char* value = getenv("SCARS_RSP_TRACE");
+        return value != nullptr && strcmp(value, "0") != 0;
+    }();
+    return enabled;
+}
+
+#define DO_DMA_READ(rd_len) do { \
+    if (scars_dma_trace_enabled()) { \
+        static unsigned scars_dma_reads = 0; \
+        if (scars_dma_reads++ < 64) { \
+            fprintf(stderr, "[dma] read  dmem=0x%03X dram=0x%06X len=0x%X\n", (dma_mem_address) & 0xFFF, (dma_dram_address), (uint32_t)(rd_len)); \
+        } \
+    } \
+    dma_rdram_to_dmem(rdram, dma_mem_address, dma_dram_address, (rd_len)); \
+} while (0)
+#define DO_DMA_WRITE(wr_len) do { \
+    if (scars_dma_trace_enabled()) { \
+        static unsigned scars_dma_writes = 0; \
+        if (scars_dma_writes++ < 64) { \
+            fprintf(stderr, "[dma] write dmem=0x%03X dram=0x%06X len=0x%X\n", (dma_mem_address) & 0xFFF, (dma_dram_address), (uint32_t)(wr_len)); \
+        } \
+    } \
+    dma_dmem_to_rdram(rdram, dma_mem_address, dma_dram_address, (wr_len)); \
+} while (0)
 
 static inline void dma_rdram_to_dmem(uint8_t* rdram, uint32_t dmem_addr, uint32_t dram_addr, uint32_t rd_len) {
     rd_len += 1; // Read length is inclusive
