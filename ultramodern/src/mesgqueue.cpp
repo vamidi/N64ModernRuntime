@@ -1,6 +1,7 @@
 #include <atomic>
 #include <chrono>
 #include <bitset>
+#include <mutex>
 #include <cstdio>
 #include <thread>
 
@@ -17,6 +18,14 @@ struct QueuedMessage {
 };
 
 static moodycamel::BlockingConcurrentQueue<QueuedMessage> external_messages {};
+
+// Guards the guest-visible message-queue structures (validCount/first and the
+// blocked_on_recv/send lists). Guest threads are native threads and run
+// concurrently: without this, a delivery can slip between a receiver's
+// "queue is empty" check and its waiter registration, inserting the message with
+// nobody to wake and leaving the receiver asleep forever. Recursive because
+// dequeue_external_messages() delivers through do_send().
+static std::recursive_mutex guest_mq_mutex;
 
 // Race probe: guest message-queue structures live in RDRAM and are mutated by
 // several native guest threads (a parked thread delivering an external message
@@ -119,13 +128,45 @@ s32 MQ_IS_FULL(OSMesgQueue* mq) {
 
 bool do_send(RDRAM_ARG PTR(OSMesgQueue) mq_, OSMesg msg, bool jam, bool block) {
     OSMesgQueue* mq = TO_PTR(OSMesgQueue, mq_);
+
+    // Insert the message and wake one receiver. Must be called with the lock held
+    // so that a receiver cannot observe "empty" and then register a waiter after
+    // this point (it would sleep with a message already in the queue).
+    const auto send_locked = [&]() {
+        if (jam) {
+            // Jams insert at the head of the message queue's buffer.
+            mq->first = (mq->first + mq->msgCount - 1) % mq->msgCount;
+            TO_PTR(OSMesg, mq->msg)[mq->first] = msg;
+            mq->validCount++;
+        }
+        else {
+            // Sends insert at the tail of the message queue's buffer.
+            s32 last = (mq->first + mq->validCount) % mq->msgCount;
+            TO_PTR(OSMesg, mq->msg)[last] = msg;
+            mq->validCount++;
+        }
+
+        // If any threads were blocked on receiving from this message queue, pop the first one and schedule it.
+        PTR(PTR(OSThread)) blocked_queue = GET_MEMBER(OSMesgQueue, mq_, blocked_on_recv);
+        int woke = -1;
+        if (!ultramodern::thread_queue_empty(PASS_RDRAM blocked_queue)) {
+            PTR(OSThread) waiter = ultramodern::thread_queue_pop(PASS_RDRAM blocked_queue);
+            if (waiter != NULLPTR) {
+                woke = TO_PTR(OSThread, waiter)->id;
+                ultramodern::schedule_running_thread(PASS_RDRAM waiter);
+            }
+        }
+        SCARS_SCHED_TRACE("[mq] deliver mq=%08X msg=%08X count=%d woke=%d\n",
+            (uint32_t)mq_, (uint32_t)msg, MQ_GET_COUNT(mq), woke);
+        return true;
+    };
+
     if (!block) {
+        std::lock_guard<std::recursive_mutex> lock{guest_mq_mutex};
         // If non-blocking, fail if the queue is full.
         if (MQ_IS_FULL(mq)) {
             static std::atomic<uint64_t> drop_total{0};
             const uint64_t drops = drop_total.fetch_add(1, std::memory_order_relaxed) + 1;
-            // A stalled run spins here millions of times per second (the message is
-            // re-queued and retried), so summary once a second, not per N drops.
             static std::atomic<int64_t> last_summary_ms{0};
             const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -137,75 +178,82 @@ bool do_send(RDRAM_ARG PTR(OSMesgQueue) mq_, OSMesg msg, bool jam, bool block) {
             }
             return false;
         }
-    }
-    else {
-        // Otherwise, yield this thread until the queue has room.
-        while (MQ_IS_FULL(mq)) {
-            SCARS_SCHED_TRACE("[mq] T%d park-send mq=%08X count=%d\n", TO_PTR(OSThread, ultramodern::this_thread())->id, (uint32_t)mq_, MQ_GET_COUNT(mq));
-            dequeue_external_messages(PASS_RDRAM1);
-            if (!MQ_IS_FULL(mq)) {
-                break;
-            }
-            ultramodern::thread_queue_insert(PASS_RDRAM GET_MEMBER(OSMesgQueue, mq_, blocked_on_send), ultramodern::this_thread());
-            ultramodern::run_next_thread_and_wait(PASS_RDRAM1);
-        }
-    }
-    
-    if (jam) {
-        // Jams insert at the head of the message queue's buffer.
-        mq->first = (mq->first + mq->msgCount - 1) % mq->msgCount;
-        TO_PTR(OSMesg, mq->msg)[mq->first] = msg;
-        mq->validCount++;
-    }
-    else {
-        // Sends insert at the tail of the message queue's buffer.
-        s32 last = (mq->first + mq->validCount) % mq->msgCount;
-        TO_PTR(OSMesg, mq->msg)[last] = msg;
-        mq->validCount++;
+        return send_locked();
     }
 
-    // If any threads were blocked on receiving from this message queue, pop the first one and schedule it.
-    PTR(PTR(OSThread)) blocked_queue = GET_MEMBER(OSMesgQueue, mq_, blocked_on_recv);
-    int woke = -1;
-    if (!ultramodern::thread_queue_empty(PASS_RDRAM blocked_queue)) {
-        PTR(OSThread) waiter = ultramodern::thread_queue_pop(PASS_RDRAM blocked_queue);
-        if (waiter != NULLPTR) {
-            woke = TO_PTR(OSThread, waiter)->id;
-            ultramodern::schedule_running_thread(PASS_RDRAM waiter);
+    // Blocking send: wait for room, but never hold the lock across a wait.
+    for (;;) {
+        {
+            std::lock_guard<std::recursive_mutex> lock{guest_mq_mutex};
+            if (!MQ_IS_FULL(mq)) {
+                return send_locked();
+            }
+            SCARS_SCHED_TRACE("[mq] T%d park-send mq=%08X count=%d\n",
+                TO_PTR(OSThread, ultramodern::this_thread())->id, (uint32_t)mq_, MQ_GET_COUNT(mq));
+            ultramodern::thread_queue_insert(PASS_RDRAM GET_MEMBER(OSMesgQueue, mq_, blocked_on_send),
+                ultramodern::this_thread());
         }
+        dequeue_external_messages(PASS_RDRAM1);
+        ultramodern::run_next_thread_and_wait(PASS_RDRAM1);
+        // Space may have appeared (the receiver pops us) or we were woken for
+        // something else; make sure we are not left on the blocked list twice.
+        std::lock_guard<std::recursive_mutex> lock{guest_mq_mutex};
+        ultramodern::thread_queue_remove(PASS_RDRAM GET_MEMBER(OSMesgQueue, mq_, blocked_on_send),
+            ultramodern::this_thread());
     }
-    SCARS_SCHED_TRACE("[mq] deliver mq=%08X msg=%08X count=%d woke=%d\n", (uint32_t)mq_, (uint32_t)msg, MQ_GET_COUNT(mq), woke);
-    return true;
 }
 
 bool do_recv(RDRAM_ARG PTR(OSMesgQueue) mq_, PTR(OSMesg) msg_, bool block) {
     OSMesgQueue* mq = TO_PTR(OSMesgQueue, mq_);
     if (!block) {
+        std::lock_guard<std::recursive_mutex> lock{guest_mq_mutex};
         // If non-blocking, fail if the queue is empty
         if (MQ_IS_EMPTY(mq)) {
             return false;
         }
     } else {
-        // Otherwise, yield this thread in a loop until the queue is no longer full
-        while (MQ_IS_EMPTY(mq)) {
-            SCARS_SCHED_TRACE("[mq] T%d park-recv mq=%08X count=%d\n", TO_PTR(OSThread, ultramodern::this_thread())->id, (uint32_t)mq_, MQ_GET_COUNT(mq));
-            // Deliver anything already queued by host threads (VI/AI/SP/...)
-            // before parking. Without this a message can sit in the host queue
-            // while every guest thread is blocked, which stalls the game.
-            dequeue_external_messages(PASS_RDRAM1);
-            if (!MQ_IS_EMPTY(mq)) {
-                break;
+        // Register first, then re-check: a delivery that happens after the
+        // registration always sees the waiter and wakes it, and a delivery that
+        // happened before is visible in the re-check. The two sides share the
+        // lock, so there is no window in which both are false.
+        for (;;) {
+            {
+                std::lock_guard<std::recursive_mutex> lock{guest_mq_mutex};
+                if (!MQ_IS_EMPTY(mq)) {
+                    break;
+                }
+                SCARS_SCHED_TRACE("[mq] T%d park-recv mq=%08X count=%d\n",
+                    TO_PTR(OSThread, ultramodern::this_thread())->id, (uint32_t)mq_, MQ_GET_COUNT(mq));
+                ultramodern::thread_queue_insert(PASS_RDRAM GET_MEMBER(OSMesgQueue, mq_, blocked_on_recv),
+                    ultramodern::this_thread());
             }
-            ultramodern::thread_queue_insert(PASS_RDRAM GET_MEMBER(OSMesgQueue, mq_, blocked_on_recv), ultramodern::this_thread());
+
+            // Deliver anything already queued by host threads (VI/AI/SP/...).
+            dequeue_external_messages(PASS_RDRAM1);
+
+            {
+                std::lock_guard<std::recursive_mutex> lock{guest_mq_mutex};
+                if (!MQ_IS_EMPTY(mq)) {
+                    // The message arrived after we registered but before we
+                    // parked. Nothing woke us (the sender found no waiter at the
+                    // time), so take it now and drop the registration.
+                    ultramodern::thread_queue_remove(PASS_RDRAM GET_MEMBER(OSMesgQueue, mq_, blocked_on_recv),
+                        ultramodern::this_thread());
+                    break;
+                }
+            }
+
             ultramodern::run_next_thread_and_wait(PASS_RDRAM1);
         }
     }
 
-    SCARS_SCHED_TRACE("[mq] recv mq=%08X count=%d(->%d) by T%d\n", (uint32_t)mq_, MQ_GET_COUNT(mq), MQ_GET_COUNT(mq) - 1, TO_PTR(OSThread, ultramodern::this_thread())->id);
+    std::lock_guard<std::recursive_mutex> lock{guest_mq_mutex};
     if (msg_ != NULLPTR) {
         *TO_PTR(OSMesg, msg_) = TO_PTR(OSMesg, mq->msg)[mq->first];
     }
-    
+
+    SCARS_SCHED_TRACE("[mq] recv mq=%08X count=%d(->%d) by T%d\n", (uint32_t)mq_,
+        MQ_GET_COUNT(mq), MQ_GET_COUNT(mq) - 1, TO_PTR(OSThread, ultramodern::this_thread())->id);
     mq->first = (mq->first + 1) % mq->msgCount;
     mq->validCount--;
 
