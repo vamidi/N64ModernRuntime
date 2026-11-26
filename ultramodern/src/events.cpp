@@ -261,6 +261,14 @@ void vi_thread_func() {
             }
         }
 
+        // Host pump: deliver queued completions even if no guest thread is
+        // running. Delivery used to depend on a guest thread pumping, so when the
+        // last runnable guest parked, the completion that would wake it sat in
+        // the host queue forever. This thread is always alive.
+        if (ultramodern::is_game_started()) {
+            ultramodern::dequeue_external_messages(events_context.rdram);
+        }
+
         if (events_callbacks.vi_callback != nullptr) {
             events_callbacks.vi_callback();
         }

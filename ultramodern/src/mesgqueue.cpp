@@ -25,7 +25,7 @@ static moodycamel::BlockingConcurrentQueue<QueuedMessage> external_messages {};
 // "queue is empty" check and its waiter registration, inserting the message with
 // nobody to wake and leaving the receiver asleep forever. Recursive because
 // dequeue_external_messages() delivers through do_send().
-static std::recursive_mutex guest_mq_mutex;
+#define guest_mq_mutex (ultramodern::guest_state_mutex())
 
 // Race probe: guest message-queue structures live in RDRAM and are mutated by
 // several native guest threads (a parked thread delivering an external message
@@ -86,9 +86,9 @@ void ultramodern::enqueue_external_message(PTR(OSMesgQueue) mq, OSMesg msg, bool
 }
 
 bool do_send(RDRAM_ARG PTR(OSMesgQueue) mq_, OSMesg msg, bool jam, bool block);
-void dequeue_external_messages(RDRAM_ARG1);
 
-void dequeue_external_messages(RDRAM_ARG1) {
+
+void ultramodern::dequeue_external_messages(uint8_t* rdram) {
     ScarsDeliveryProbe probe{"dequeue_external_messages"};
     QueuedMessage to_send;
     std::vector<QueuedMessage> requeued_messages{};
@@ -214,7 +214,7 @@ bool do_send(RDRAM_ARG PTR(OSMesgQueue) mq_, OSMesg msg, bool jam, bool block) {
             ultramodern::thread_queue_insert(PASS_RDRAM GET_MEMBER(OSMesgQueue, mq_, blocked_on_send),
                 ultramodern::this_thread());
         }
-        dequeue_external_messages(PASS_RDRAM1);
+        ultramodern::dequeue_external_messages(rdram);
         ultramodern::run_next_thread_and_wait(PASS_RDRAM1);
         {
             // Space may have appeared (the receiver pops us) or we were woken for
@@ -258,7 +258,7 @@ bool do_recv(RDRAM_ARG PTR(OSMesgQueue) mq_, PTR(OSMesg) msg_, bool block) {
             }
 
             // Deliver anything already queued by host threads (VI/AI/SP/...).
-            dequeue_external_messages(PASS_RDRAM1);
+            ultramodern::dequeue_external_messages(rdram);
 
             {
                 std::lock_guard<std::recursive_mutex> lock{guest_mq_mutex};
@@ -318,7 +318,7 @@ extern "C" s32 osSendMesg(RDRAM_ARG PTR(OSMesgQueue) mq_, OSMesg msg, s32 flags)
     }
     
     // Handle any messages that have been received from an external thread.
-    dequeue_external_messages(PASS_RDRAM1);
+    ultramodern::dequeue_external_messages(rdram);
 
     // Try to send the message.
     bool sent = do_send(PASS_RDRAM mq_, msg, jam, flags == OS_MESG_BLOCK);
@@ -340,7 +340,7 @@ extern "C" s32 osJamMesg(RDRAM_ARG PTR(OSMesgQueue) mq_, OSMesg msg, s32 flags) 
     }
     
     // Handle any messages that have been received from an external thread.
-    dequeue_external_messages(PASS_RDRAM1);
+    ultramodern::dequeue_external_messages(rdram);
 
     // Try to send the message.
     bool sent = do_send(PASS_RDRAM mq_, msg, jam, flags == OS_MESG_BLOCK);
@@ -357,7 +357,7 @@ extern "C" s32 osRecvMesg(RDRAM_ARG PTR(OSMesgQueue) mq_, PTR(OSMesg) msg_, s32 
     assert(ultramodern::is_game_thread() && "RecvMesg not allowed outside of game threads.");
     
     // Handle any messages that have been received from an external thread.
-    dequeue_external_messages(PASS_RDRAM1);
+    ultramodern::dequeue_external_messages(rdram);
 
     // Try to receive a message.
     bool received = do_recv(PASS_RDRAM mq_, msg_, flags == OS_MESG_BLOCK);

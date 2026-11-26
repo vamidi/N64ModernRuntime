@@ -2,6 +2,7 @@
 #define __ultramodern_HPP__
 
 #include <thread>
+#include <mutex>
 #include <cassert>
 #include <stdexcept>
 #include <span>
@@ -72,6 +73,16 @@ struct MessageQueueControl {
     bool requeue_dp = true;
 };
 void set_message_queue_control(const MessageQueueControl& mqc);
+
+// One recursive lock for all guest-visible scheduler state: the message queues
+// (validCount/first and the blocked lists) and the thread queues. Guest threads
+// are native threads, and the host pump below also touches this state, so every
+// mutation goes through this lock.
+std::recursive_mutex& guest_state_mutex();
+
+// Delivers everything the host has queued into the guest message queues. Safe to
+// call from a host thread (see the VI pump in events.cpp).
+void dequeue_external_messages(uint8_t* rdram);
 void enqueue_external_message_src(PTR(OSMesgQueue) mq, OSMesg msg, bool jam, EventMessageSource src);
 void enqueue_external_message(PTR(OSMesgQueue) mq, OSMesg msg, bool jam, bool requeue_if_blocked);
 void wait_for_external_message(RDRAM_ARG1);

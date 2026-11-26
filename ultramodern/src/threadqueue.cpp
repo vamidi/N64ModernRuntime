@@ -1,9 +1,22 @@
 #include <cassert>
 #include <cstdio>
+#include <mutex>
 
 #include "ultramodern/ultramodern.hpp"
 
 static PTR(OSThread) running_queue_impl = NULLPTR;
+
+std::recursive_mutex& ultramodern::guest_state_mutex() {
+    static std::recursive_mutex mutex;
+    return mutex;
+}
+
+namespace {
+struct GuestStateLock {
+    std::lock_guard<std::recursive_mutex> guard;
+    GuestStateLock() : guard(ultramodern::guest_state_mutex()) {}
+};
+} // namespace
 // Captured so the stall dump (which runs on a non-guest thread) can resolve
 // guest pointers. Every queue operation already carries it.
 static uint8_t* scars_rdram_for_dump = nullptr;
@@ -70,6 +83,7 @@ void scars_dump_threads() {
 }
 
 void ultramodern::thread_queue_insert(RDRAM_ARG PTR(PTR(OSThread)) queue_, PTR(OSThread) toadd_) {
+    GuestStateLock lock;
     scars_rdram_for_dump = rdram;
     scars_register_thread(toadd_);
     PTR(OSThread)* cur = queue_to_ptr(PASS_RDRAM queue_);
@@ -100,6 +114,7 @@ void ultramodern::thread_queue_insert(RDRAM_ARG PTR(PTR(OSThread)) queue_, PTR(O
 }
 
 PTR(OSThread) ultramodern::thread_queue_pop(RDRAM_ARG PTR(PTR(OSThread)) queue_) {
+    GuestStateLock lock;
     PTR(OSThread)* queue = queue_to_ptr(PASS_RDRAM queue_);
     PTR(OSThread) ret = *queue;
     // Popping an empty queue has to be a no-op: callers poll it (the idle loop
@@ -114,6 +129,7 @@ PTR(OSThread) ultramodern::thread_queue_pop(RDRAM_ARG PTR(PTR(OSThread)) queue_)
 }
 
 bool ultramodern::thread_queue_remove(RDRAM_ARG PTR(PTR(OSThread)) queue_, PTR(OSThread) t_) {
+    GuestStateLock lock;
     // The old implementation re-resolved the head on every iteration instead of
     // advancing through the links, so it could only ever remove the head and
     // spun forever on any list whose head had a successor. A blocked thread that
@@ -134,11 +150,13 @@ bool ultramodern::thread_queue_remove(RDRAM_ARG PTR(PTR(OSThread)) queue_, PTR(O
 }
 
 bool ultramodern::thread_queue_empty(RDRAM_ARG PTR(PTR(OSThread)) queue_) {
+    GuestStateLock lock;
     PTR(OSThread)* queue = queue_to_ptr(PASS_RDRAM queue_);
     return *queue == NULLPTR;
 }
 
 PTR(OSThread) ultramodern::thread_queue_peek(RDRAM_ARG PTR(PTR(OSThread)) queue_) {
+    GuestStateLock lock;
     PTR(OSThread)* queue = queue_to_ptr(PASS_RDRAM queue_);
     return *queue;
 }

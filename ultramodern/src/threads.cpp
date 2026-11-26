@@ -196,8 +196,12 @@ void ultramodern::run_next_thread_and_wait(RDRAM_ARG1) {
     // of relying on a running thread to dispatch (see N64_PROJECT_STATE.md).
     SCARS_SCHED_TRACE("[sched] T%d parking (rq=%s)\n", TO_PTR(OSThread, ultramodern::this_thread())->id,
         ultramodern::thread_queue_empty(PASS_RDRAM ultramodern::running_queue) ? "empty" : "set");
+    // Safety net for the host pump: if a delivery is ever missed, a parked thread
+    // still wakes by itself and retries instead of sleeping forever. 2 ms costs
+    // nothing next to a frame and turns any remaining lost wake-up into a delay
+    // rather than a deadlock.
     while (ultramodern::thread_queue_empty(PASS_RDRAM ultramodern::running_queue)) {
-        ultramodern::wait_for_external_message(PASS_RDRAM1);
+        ultramodern::wait_for_external_message_timed(PASS_RDRAM1, 2);
     }
 
     run_next_thread(PASS_RDRAM1);
