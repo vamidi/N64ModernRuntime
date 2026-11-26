@@ -22,7 +22,9 @@ void ultramodern::check_running_queue(RDRAM_ARG1) {
         OSThread* next_thread = TO_PTR(OSThread, ultramodern::thread_queue_peek(PASS_RDRAM running_queue));
         OSThread* self = TO_PTR(OSThread, ultramodern::this_thread());
         if (next_thread->priority > self->priority) {
-            ultramodern::thread_queue_pop(PASS_RDRAM running_queue);
+            if (ultramodern::thread_queue_pop(PASS_RDRAM running_queue) == NULLPTR) {
+                return;
+            }
             // Swap to the higher priority thread.
             swap_to_thread(PASS_RDRAM next_thread);
         }

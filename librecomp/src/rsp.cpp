@@ -1,5 +1,7 @@
 #include <cassert>
 #include <cstring>
+#include <cstdio>
+#include <cstdlib>
 #include <cinttypes>
 
 #include "rsp.hpp"
@@ -45,8 +47,14 @@ bool recomp::rsp::run_task(uint8_t* rdram, const OSTask* task) {
     // Load the OSTask into DMEM
     memcpy(&dmem[0xFC0], task, sizeof(OSTask));
 
-    // Load the ucode data into DMEM
-    dma_rdram_to_dmem(rdram, 0x0000, task->t.ucode_data, 0xF80 - 1);
+    // Load the ucode data into DMEM. The size comes from the task: copying 0xF80
+    // bytes regardless would spill into the audio ABI's I/O buffers at 0x360.
+    const uint32_t ucode_data_size = task->t.ucode_data_size != 0 ? task->t.ucode_data_size : 0xF80;
+    dma_rdram_to_dmem(rdram, 0x0000, task->t.ucode_data, ucode_data_size - 1);
+
+    // The audio ABI starts with a zero command and then DMAs the ACMD list in
+    // itself (dispatcher at 0x1064, refill at 0x10D4), so no preload is wanted:
+    // feeding it directly made the first dispatch run an uninitialised handler.
 
     // Run the ucode
     RspExitReason exit_reason = ucode_func(rdram, task->t.ucode);

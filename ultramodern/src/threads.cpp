@@ -165,17 +165,39 @@ void resume_thread(OSThread* t) {
 }
 
 void run_next_thread(RDRAM_ARG1) {
+    // Nothing runnable is a normal idle state (the CPU waits for an interrupt),
+    // and a parked thread may have taken the entry between the check and the
+    // pop. Let the caller's wait loop continue instead of aborting the process.
     if (ultramodern::thread_queue_empty(PASS_RDRAM ultramodern::running_queue)) {
-        throw std::runtime_error("No threads left to run!\n");
+        return;
     }
 
-    OSThread* to_run = TO_PTR(OSThread, ultramodern::thread_queue_pop(PASS_RDRAM ultramodern::running_queue));
+    PTR(OSThread) popped = ultramodern::thread_queue_pop(PASS_RDRAM ultramodern::running_queue);
+    if (popped == NULLPTR) {
+        return;
+    }
+    OSThread* to_run = TO_PTR(OSThread, popped);
     debug_printf("[Scheduling] Resuming execution of thread %d\n", to_run->id);
     to_run->context->running.signal();
 }
 
 void ultramodern::run_next_thread_and_wait(RDRAM_ARG1) {
     UltraThreadContext* cur_context = TO_PTR(OSThread, thread_self)->context;
+
+    // Having nothing runnable is not a deadlock: the CPU idles until an
+    // interrupt posts an event message. S.C.A.R.S parks every thread at once
+    // (main waits for VI, graphics for SP, audio for AI). Upstream throws
+    // "No threads left to run!" here.
+    //
+    // Known limitation: when the last runnable thread parks while the running
+    // queue is non-empty, queued event messages are not delivered until some
+    // guest thread runs again; the game can stall on the boot logo. Fixing it
+    // properly needs the runtime to wake a blocked thread on delivery instead
+    // of relying on a running thread to dispatch (see N64_PROJECT_STATE.md).
+    while (ultramodern::thread_queue_empty(PASS_RDRAM ultramodern::running_queue)) {
+        ultramodern::wait_for_external_message(PASS_RDRAM1);
+    }
+
     run_next_thread(PASS_RDRAM1);
     wait_for_resumed(PASS_RDRAM cur_context);
 }
@@ -244,7 +266,11 @@ extern "C" void osStartThread(RDRAM_ARG PTR(OSThread) t_) {
     else {
         t->state = OSThreadState::QUEUED;
         resume_thread(t);
-        //throw ultramodern::thread_terminated{};
+        // The entrypoint thread has no UltraThreadContext, so the only way to
+        // end it is to unwind out of the guest boot code. `wait_for_game_started`
+        // catches this around the entrypoint call. Without the throw the guest
+        // boot stub keeps running and hits its terminal `break`.
+        throw ultramodern::thread_terminated{};
     }
 }
 

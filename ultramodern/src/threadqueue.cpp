@@ -15,6 +15,14 @@ void ultramodern::thread_queue_insert(RDRAM_ARG PTR(PTR(OSThread)) queue_, PTR(O
     PTR(OSThread)* cur = queue_to_ptr(PASS_RDRAM queue_);
     OSThread* toadd = TO_PTR(OSThread, toadd_); 
     debug_printf("[Thread Queue] Inserting thread %d into queue 0x%08X\n", toadd->id, (uintptr_t)queue_);
+
+    // Inserting a thread that is already queued would make it run twice later.
+    // do_recv() re-registers on each wake-up, so this has to be idempotent.
+    for (PTR(OSThread) it = *cur; it != NULLPTR; it = TO_PTR(OSThread, it)->next) {
+        if (it == toadd_) {
+            return;
+        }
+    }
     while (*cur && TO_PTR(OSThread, *cur)->priority > toadd->priority) {
         cur = &TO_PTR(OSThread, *cur)->next;
     }

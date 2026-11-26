@@ -36,6 +36,7 @@ void ultramodern::enqueue_external_message(PTR(OSMesgQueue) mq, OSMesg msg, bool
 }
 
 bool do_send(RDRAM_ARG PTR(OSMesgQueue) mq_, OSMesg msg, bool jam, bool block);
+void dequeue_external_messages(RDRAM_ARG1);
 
 void dequeue_external_messages(RDRAM_ARG1) {
     QueuedMessage to_send;
@@ -101,6 +102,10 @@ bool do_send(RDRAM_ARG PTR(OSMesgQueue) mq_, OSMesg msg, bool jam, bool block) {
         // Otherwise, yield this thread until the queue has room.
         while (MQ_IS_FULL(mq)) {
             debug_printf("[Message Queue] Thread %d is blocked on send\n", TO_PTR(OSThread, ultramodern::this_thread())->id);
+            dequeue_external_messages(PASS_RDRAM1);
+            if (!MQ_IS_FULL(mq)) {
+                break;
+            }
             ultramodern::thread_queue_insert(PASS_RDRAM GET_MEMBER(OSMesgQueue, mq_, blocked_on_send), ultramodern::this_thread());
             ultramodern::run_next_thread_and_wait(PASS_RDRAM1);
         }
@@ -122,7 +127,10 @@ bool do_send(RDRAM_ARG PTR(OSMesgQueue) mq_, OSMesg msg, bool jam, bool block) {
     // If any threads were blocked on receiving from this message queue, pop the first one and schedule it.
     PTR(PTR(OSThread)) blocked_queue = GET_MEMBER(OSMesgQueue, mq_, blocked_on_recv);
     if (!ultramodern::thread_queue_empty(PASS_RDRAM blocked_queue)) {
-        ultramodern::schedule_running_thread(PASS_RDRAM ultramodern::thread_queue_pop(PASS_RDRAM blocked_queue));
+        PTR(OSThread) waiter = ultramodern::thread_queue_pop(PASS_RDRAM blocked_queue);
+        if (waiter != NULLPTR) {
+            ultramodern::schedule_running_thread(PASS_RDRAM waiter);
+        }
     }
     
     return true;
@@ -139,6 +147,13 @@ bool do_recv(RDRAM_ARG PTR(OSMesgQueue) mq_, PTR(OSMesg) msg_, bool block) {
         // Otherwise, yield this thread in a loop until the queue is no longer full
         while (MQ_IS_EMPTY(mq)) {
             debug_printf("[Message Queue] Thread %d is blocked on receive\n", TO_PTR(OSThread, ultramodern::this_thread())->id);
+            // Deliver anything already queued by host threads (VI/AI/SP/...)
+            // before parking. Without this a message can sit in the host queue
+            // while every guest thread is blocked, which stalls the game.
+            dequeue_external_messages(PASS_RDRAM1);
+            if (!MQ_IS_EMPTY(mq)) {
+                break;
+            }
             ultramodern::thread_queue_insert(PASS_RDRAM GET_MEMBER(OSMesgQueue, mq_, blocked_on_recv), ultramodern::this_thread());
             ultramodern::run_next_thread_and_wait(PASS_RDRAM1);
         }
@@ -154,7 +169,10 @@ bool do_recv(RDRAM_ARG PTR(OSMesgQueue) mq_, PTR(OSMesg) msg_, bool block) {
     // If any threads were blocked on sending to this message queue, pop the first one and schedule it.
     PTR(PTR(OSThread)) blocked_queue = GET_MEMBER(OSMesgQueue, mq_, blocked_on_send);
     if (!ultramodern::thread_queue_empty(PASS_RDRAM blocked_queue)) {
-        ultramodern::schedule_running_thread(PASS_RDRAM ultramodern::thread_queue_pop(PASS_RDRAM blocked_queue));
+        PTR(OSThread) waiter = ultramodern::thread_queue_pop(PASS_RDRAM blocked_queue);
+        if (waiter != NULLPTR) {
+            ultramodern::schedule_running_thread(PASS_RDRAM waiter);
+        }
     }
 
     return true;
