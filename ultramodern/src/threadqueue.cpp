@@ -33,8 +33,45 @@ static PTR(OSThread)* queue_to_ptr(RDRAM_ARG PTR(PTR(OSThread)) queue) {
     return TO_PTR(PTR(OSThread), queue);
 }
 
+// Every guest thread passes through a queue operation, so this is a complete
+// registry without touching thread creation: id -> guest pointer.
+static PTR(OSThread) scars_thread_registry[32] = {};
+
+static void scars_register_thread(PTR(OSThread) t_) {
+    if (t_ == NULLPTR) {
+        return;
+    }
+    OSThread* t = reinterpret_cast<OSThread*>(scars_rdram_for_dump + (t_ & 0x1FFFFFFF));
+    const uint32_t id = t->id;
+    if (id < 32) {
+        scars_thread_registry[id] = t_;
+    }
+}
+
+void scars_dump_threads() {
+    std::fprintf(stderr, "[stall]   threads:");
+    for (uint32_t id = 0; id < 32; id++) {
+        if (scars_thread_registry[id] == NULLPTR) {
+            continue;
+        }
+        OSThread* t = reinterpret_cast<OSThread*>(scars_rdram_for_dump + (scars_thread_registry[id] & 0x1FFFFFFF));
+        const char* state = "?";
+        switch ((int)t->state) {
+            case 0: state = "STOPPED"; break;
+            case 1: state = "RUNNABLE"; break;
+            case 2: state = "RUNNING"; break;
+            case 4: state = "WAITING"; break;
+            case 8: state = "QUEUED"; break;
+            default: break;
+        }
+        std::fprintf(stderr, " T%d(pri=%d,%s)", (int)id, (int)t->priority, state);
+    }
+    std::fprintf(stderr, "\n");
+}
+
 void ultramodern::thread_queue_insert(RDRAM_ARG PTR(PTR(OSThread)) queue_, PTR(OSThread) toadd_) {
     scars_rdram_for_dump = rdram;
+    scars_register_thread(toadd_);
     PTR(OSThread)* cur = queue_to_ptr(PASS_RDRAM queue_);
     OSThread* toadd = TO_PTR(OSThread, toadd_); 
     debug_printf("[Thread Queue] Inserting thread %d into queue 0x%08X\n", toadd->id, (uintptr_t)queue_);
@@ -77,16 +114,20 @@ PTR(OSThread) ultramodern::thread_queue_pop(RDRAM_ARG PTR(PTR(OSThread)) queue_)
 }
 
 bool ultramodern::thread_queue_remove(RDRAM_ARG PTR(PTR(OSThread)) queue_, PTR(OSThread) t_) {
-    debug_printf("[Thread Queue] Removing thread %d from queue 0x%08X\n", TO_PTR(OSThread, t_)->id, (uintptr_t)queue_);
-
-    PTR(PTR(OSThread)) cur = queue_;
-    while (cur != NULLPTR) {
-        PTR(OSThread)* cur_ptr = queue_to_ptr(PASS_RDRAM queue_);
-        if (*cur_ptr == t_) {
-            *cur_ptr = TO_PTR(OSThread, *cur_ptr)->next;
+    // The old implementation re-resolved the head on every iteration instead of
+    // advancing through the links, so it could only ever remove the head and
+    // spun forever on any list whose head had a successor. A blocked thread that
+    // could not be removed stayed registered on a queue it was no longer waiting
+    // for; a later delivery then "woke" that stale entry and left the real
+    // waiter asleep (the observed deadlock).
+    PTR(OSThread)* cur = queue_to_ptr(PASS_RDRAM queue_);
+    while (*cur != NULLPTR) {
+        if (*cur == t_) {
+            *cur = TO_PTR(OSThread, *cur)->next;
+            TO_PTR(OSThread, t_)->queue = NULLPTR;
             return true;
         }
-        cur = TO_PTR(OSThread, *cur_ptr)->next;
+        cur = &TO_PTR(OSThread, *cur)->next;
     }
 
     return false;

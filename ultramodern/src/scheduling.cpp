@@ -50,6 +50,8 @@ void ultramodern::detail::sched_record(const char* fmt, ...) {
 }
 
 void scars_dump_running_queue();
+void scars_dump_threads();
+size_t scars_external_queue_size();
 
 // Event queues registered by the game (index = OS_EVENT_*), so a stall dump can
 // show whether a queue is full and whether anyone is even blocked on it.
@@ -68,6 +70,7 @@ static void scars_dump_event_queues() {
         "SW1", "SW2", "CART", "COUNTER", "SP", "SI", "AI", "VI",
         "PI", "DP", "CPU_BREAK", "SP_BREAK", "FAULT", "THREADSTATUS", "PRENMI"
     };
+    std::fprintf(stderr, "[stall]   host message queue: %zu pending\n", scars_external_queue_size());
     std::fprintf(stderr, "[stall]   queue table: SP=%08X AI=%08X VI=%08X DP=%08X SI=%08X\n",
         scars_ev_queues[4], scars_ev_queues[6], scars_ev_queues[7], scars_ev_queues[9], scars_ev_queues[5]);
     for (int id = 0; id < 15; id++) {
@@ -80,8 +83,15 @@ static void scars_dump_event_queues() {
         for (PTR(OSThread) it = mq->blocked_on_recv; it != NULLPTR && recv_waiters < 32; recv_waiters++) {
             it = reinterpret_cast<OSThread*>(scars_rdram_ptr() + (it & 0x1FFFFFFF))->next;
         }
-        std::fprintf(stderr, "[stall]   queue %-12s %08X valid=%d/%d recv_waiters=%d\n",
+        std::fprintf(stderr, "[stall]   queue %-12s %08X valid=%d/%d recv_waiters=%d [",
             names[id] != nullptr ? names[id] : "?", addr, mq->validCount, mq->msgCount, recv_waiters);
+        int guard = 0;
+        for (PTR(OSThread) it = mq->blocked_on_recv; it != NULLPTR && guard < 32; guard++) {
+            OSThread* w = reinterpret_cast<OSThread*>(scars_rdram_ptr() + (it & 0x1FFFFFFF));
+            std::fprintf(stderr, " T%d", (int)w->id);
+            it = w->next;
+        }
+        std::fprintf(stderr, " ]\n");
     }
 }
 
@@ -98,6 +108,7 @@ void scars_sched_dump_recent(const char* why) {
         }
     }
     scars_dump_running_queue();
+    scars_dump_threads();
     scars_dump_event_queues();
     std::fflush(stderr);
 }
