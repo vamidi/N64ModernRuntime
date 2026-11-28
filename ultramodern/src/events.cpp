@@ -241,13 +241,11 @@ void vi_thread_func() {
             // printf("Skipping the next VI wait\n");
             next = std::chrono::high_resolution_clock::now();
         }
-        // Wait for the next retrace in short steps so AI completions are noticed
-        // within ~2 ms of the buffer ending rather than up to a frame late. The
-        // overshoot is bounded by 2 ms, far below a retrace.
-        while (std::chrono::high_resolution_clock::now() < next) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
-            send_pending_ai_completions();
-        }
+        // AI completions are derived from the real device queue, which only
+        // changes as audio plays, so checking once per retrace is enough. Polling
+        // every 2 ms here fought the Windows timer granularity (~15 ms) and
+        // dropped the retrace rate to ~9/s.
+        ultramodern::sleep_until(next);
         auto time_now = ultramodern::time_since_start();
         // Calculate how many VIs have passed
         uint64_t new_total_vis = (time_now * (60 * ultramodern::get_speed_multiplier()) / 1000ms) + 1;
@@ -286,7 +284,7 @@ void vi_thread_func() {
                 }
                 remaining_retraces = cur_state->retrace_count;
             }
-            send_pending_ai_completions();
+
         }
 
         // Host pump: deliver queued completions even if no guest thread is
@@ -296,6 +294,11 @@ void vi_thread_func() {
         if (ultramodern::is_game_started()) {
             ultramodern::dequeue_external_messages(events_context.rdram);
         }
+
+        // AI completions are sent every retrace, including before the game is
+        // "started": the audio driver begins waiting for its first completion
+        // early, and gating this on is_game_started() deadlocked the boot.
+        send_pending_ai_completions();
 
         if (events_callbacks.vi_callback != nullptr) {
             events_callbacks.vi_callback();
