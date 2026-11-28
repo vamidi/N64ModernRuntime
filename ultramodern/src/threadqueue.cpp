@@ -30,9 +30,17 @@ extern "C" uint8_t* scars_rdram_ptr() {
 
 void scars_dump_running_queue() {
     std::fprintf(stderr, "[stall]   running queue:");
+    if (scars_rdram_for_dump == nullptr) {
+        std::fprintf(stderr, " (no rdram yet)\n");
+        return;
+    }
     int guard = 0;
     for (PTR(OSThread) it = running_queue_impl; it != NULLPTR && guard < 32; guard++) {
-        OSThread* t = reinterpret_cast<OSThread*>(scars_rdram_for_dump + it);
+        // Guest pointers are 32-bit KSEG addresses; they have to be masked into
+        // the RDRAM window before being used as an offset. Adding them raw
+        // (0x803xxxxx) reads far outside the allocation and crashes - this was
+        // the crash attributed to the game.
+        OSThread* t = reinterpret_cast<OSThread*>(scars_rdram_for_dump + (it & 0x1FFFFFFF));
         std::fprintf(stderr, " T%d(pri=%d,state=%d)", t->id, t->priority, (int)t->state);
         it = t->next;
     }
