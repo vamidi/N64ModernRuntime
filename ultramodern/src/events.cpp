@@ -191,6 +191,31 @@ extern moodycamel::LightweightSemaphore graphics_shutdown_ready;
 
 void set_dummy_vi(bool odd);
 
+
+// Sends one AI completion event per buffer the emulated AI has finished. The
+// hardware interrupt fires at the end of a buffer (~45 ms here); driving it from
+// the retrace instead added up to a full frame of latency to every submission and
+// made the game produce ~2.7x realtime.
+static void send_pending_ai_completions() {
+    static unsigned long long last_sent = 0;
+    extern void scars_guest_hw_tick();
+    extern unsigned long long scars_guest_hw_ai_completions();
+    // Advance the AI model first: it is what decides whether a buffer has ended.
+    scars_guest_hw_tick();
+    const unsigned long long completed = scars_guest_hw_ai_completions();
+    if (completed <= last_sent) {
+        return;
+    }
+    std::lock_guard lock{ events_context.message_mutex };
+    while (last_sent < completed) {
+        last_sent++;
+        if (events_context.ai.mq != NULLPTR) {
+            ultramodern::enqueue_external_message_src(events_context.ai.mq, events_context.ai.msg, false,
+                                                      ultramodern::EventMessageSource::Ai);
+        }
+    }
+}
+
 void vi_thread_func() {
     ultramodern::set_native_thread_name("VI Thread");
     // This thread should be prioritized over every other thread in the application, as it's what allows
@@ -216,7 +241,13 @@ void vi_thread_func() {
             // printf("Skipping the next VI wait\n");
             next = std::chrono::high_resolution_clock::now();
         }
-        ultramodern::sleep_until(next);
+        // Wait for the next retrace in short steps so AI completions are noticed
+        // within ~2 ms of the buffer ending rather than up to a frame late. The
+        // overshoot is bounded by 2 ms, far below a retrace.
+        while (std::chrono::high_resolution_clock::now() < next) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            send_pending_ai_completions();
+        }
         auto time_now = ultramodern::time_since_start();
         // Calculate how many VIs have passed
         uint64_t new_total_vis = (time_now * (60 * ultramodern::get_speed_multiplier()) / 1000ms) + 1;
@@ -255,10 +286,7 @@ void vi_thread_func() {
                 }
                 remaining_retraces = cur_state->retrace_count;
             }
-            if (events_context.ai.mq != NULLPTR) {
-                // Send a message to the VI queue, and do not set it to be requeued if the queue was full for the same reason as the VI message above.
-                ultramodern::enqueue_external_message_src(events_context.ai.mq, events_context.ai.msg, false, ultramodern::EventMessageSource::Ai);
-            }
+            send_pending_ai_completions();
         }
 
         // Host pump: deliver queued completions even if no guest thread is
