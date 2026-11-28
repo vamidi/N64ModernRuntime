@@ -1,6 +1,7 @@
 #include "ultramodern/ultramodern.hpp"
 
 #include "helpers.hpp"
+#include <cstdio>
 
 #define MAXCONTROLLERS 4
 
@@ -35,6 +36,7 @@ extern "C" void osContReset_recomp(uint8_t* rdram, recomp_context* ctx) {
 }
 
 extern "C" void osContStartReadData_recomp(uint8_t* rdram, recomp_context* ctx) {
+    { static int n = 0; if (n++ < 3) { std::fprintf(stderr, "[scars] cont api: StartReadData\n"); } }
     PTR(OSMesgQueue) mq = _arg<0, PTR(OSMesgQueue)>(rdram, ctx);
 
     s32 ret = osContStartReadData(PASS_RDRAM mq);
@@ -60,6 +62,7 @@ extern "C" void osContGetReadData_recomp(uint8_t* rdram, recomp_context* ctx) {
 }
 
 extern "C" void osContStartQuery_recomp(uint8_t * rdram, recomp_context * ctx) {
+    { static int n = 0; if (n++ < 6) { std::fprintf(stderr, "[scars] cont api: StartQuery\n"); } }
     PTR(OSMesgQueue) mq = _arg<0, PTR(OSMesgQueue)>(rdram, ctx);
 
     s32 ret = osContStartQuery(PASS_RDRAM mq);
@@ -69,6 +72,7 @@ extern "C" void osContStartQuery_recomp(uint8_t * rdram, recomp_context * ctx) {
 
 extern "C" void osContGetQuery_recomp(uint8_t * rdram, recomp_context * ctx) {
     PTR(OSContStatus) data = _arg<0, PTR(OSContStatus)>(rdram, ctx);
+    { static int n = 0; if (n++ < 6) { std::fprintf(stderr, "[scars] cont api: GetQuery data=0x%08X\n", (uint32_t)data); } }
 
     osContGetQuery(PASS_RDRAM data);
 }
