@@ -27,6 +27,27 @@ static moodycamel::BlockingConcurrentQueue<QueuedMessage> external_messages {};
 // dequeue_external_messages() delivers through do_send().
 #define guest_mq_mutex (ultramodern::guest_state_mutex())
 
+// Depth of a host-message pump that runs inside a guest receive. While this is
+// non-zero the current guest thread is about to recheck its queue, so a delivery
+// that targets it must not be queued as a separate wake-up (see
+// schedule_running_thread()).
+namespace {
+thread_local int recv_pump_depth = 0;
+
+struct RecvPumpGuard {
+    RecvPumpGuard() { recv_pump_depth++; }
+    ~RecvPumpGuard() { recv_pump_depth--; }
+};
+} // namespace
+
+namespace ultramodern {
+bool in_recv_pump();
+}
+
+bool ultramodern::in_recv_pump() {
+    return recv_pump_depth > 0;
+}
+
 std::bitset<32> requeue_enabled = [] {
     const ultramodern::MessageQueueControl defaults{};
     std::bitset<32> flags;
@@ -231,7 +252,10 @@ bool do_recv(RDRAM_ARG PTR(OSMesgQueue) mq_, PTR(OSMesg) msg_, bool block) {
             }
 
             // Deliver anything already queued by host threads (VI/AI/SP/...).
-            ultramodern::dequeue_external_messages(rdram);
+            {
+                RecvPumpGuard pump;
+                ultramodern::dequeue_external_messages(rdram);
+            }
 
             {
                 std::lock_guard<std::recursive_mutex> lock{guest_mq_mutex};
@@ -328,9 +352,12 @@ extern "C" s32 osRecvMesg(RDRAM_ARG PTR(OSMesgQueue) mq_, PTR(OSMesg) msg_, s32 
     OSMesgQueue *mq = TO_PTR(OSMesgQueue, mq_);
     
     assert(ultramodern::is_game_thread() && "RecvMesg not allowed outside of game threads.");
-    
+
     // Handle any messages that have been received from an external thread.
-    ultramodern::dequeue_external_messages(rdram);
+    {
+        RecvPumpGuard pump;
+        ultramodern::dequeue_external_messages(rdram);
+    }
 
     // Try to receive a message.
     bool received = do_recv(PASS_RDRAM mq_, msg_, flags == OS_MESG_BLOCK);

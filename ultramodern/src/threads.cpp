@@ -151,7 +151,9 @@ void ultramodern::set_native_thread_priority(ThreadPriority pri) {}
 #endif
 
 void wait_for_resumed(RDRAM_ARG UltraThreadContext* thread_context) {
+    SCARS_SCHED_TRACE("[sched] T%d wait-resumed\n", TO_PTR(OSThread, ultramodern::this_thread())->id);
     thread_context->running.wait();
+    SCARS_SCHED_TRACE("[sched] T%d resumed\n", TO_PTR(OSThread, ultramodern::this_thread())->id);
     // If this thread's context was replaced by another thread or deleted, destroy it again from its own context.
     // This will trigger thread cleanup instead.
     if (TO_PTR(OSThread, ultramodern::this_thread())->context != thread_context) {

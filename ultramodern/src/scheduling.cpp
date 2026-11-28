@@ -6,10 +6,17 @@
 
 #include "ultramodern/ultramodern.hpp"
 
+// Defined in mesgqueue.cpp: true while the current guest thread is pumping host
+// messages from inside a receive (it rechecks the queue immediately after).
+namespace ultramodern {
+bool in_recv_pump();
+}
+
 namespace {
+constexpr uint32_t kSchedRecordCount = 8192;
 struct SchedRecord {
     std::atomic<uint32_t> next{0};
-    char lines[512][160];
+    char lines[kSchedRecordCount][160];
 };
 SchedRecord sched_records;
 std::mutex sched_records_mutex;
@@ -34,12 +41,12 @@ void ultramodern::detail::sched_record(const char* fmt, ...) {
         }
         else {
             if (repeats != 0) {
-                const uint32_t slot = sched_records.next.fetch_add(1, std::memory_order_relaxed) % 512;
+                const uint32_t slot = sched_records.next.fetch_add(1, std::memory_order_relaxed) % kSchedRecordCount;
                 std::snprintf(sched_records.lines[slot], sizeof(sched_records.lines[slot]),
                     "  (previous line repeated %u more times)\n", repeats);
                 repeats = 0;
             }
-            const uint32_t slot = sched_records.next.fetch_add(1, std::memory_order_relaxed) % 512;
+            const uint32_t slot = sched_records.next.fetch_add(1, std::memory_order_relaxed) % kSchedRecordCount;
             std::memcpy(sched_records.lines[slot], buffer, sizeof(buffer));
             std::memcpy(last_line, buffer, sizeof(last_line));
         }
@@ -99,8 +106,8 @@ void scars_sched_dump_recent(const char* why) {
     std::lock_guard lock{sched_records_mutex};
     const uint32_t end = sched_records.next.load(std::memory_order_relaxed);
     std::fprintf(stderr, "[stall] dumping last scheduling events (%s)\n", why);
-    for (uint32_t i = 0; i < 96; i++) {
-        const uint32_t slot = (end + 512 - 96 + i) % 512;
+    for (uint32_t i = 0; i < kSchedRecordCount; i++) {
+        const uint32_t slot = (end + i) % kSchedRecordCount;
         const char* line = sched_records.lines[slot];
         if (line[0] != '\0') {
             std::fputs("  ", stderr);
@@ -122,6 +129,19 @@ bool ultramodern::detail::sched_trace_enabled() {
 }
 
 void ultramodern::schedule_running_thread(RDRAM_ARG PTR(OSThread) t_) {
+    // A delivery can target the thread that is running right now: do_recv()
+    // registers as a waiter and then pumps external messages, and the delivery
+    // for the message it is already waiting for pops that registration. Queuing
+    // the running thread creates a duplicate entry; on its next block that entry
+    // is dispatched instead of the thread that has been waiting, which is the
+    // black-screen starvation. The current thread is inside do_recv(), which
+    // rechecks the queue right after the pump, so no wake-up is needed. Only do
+    // this for the receive pump: when the thread is parked in
+    // wait_for_external_message() the queued entry *is* the wake-up.
+    if (ultramodern::is_game_thread() && t_ == ultramodern::this_thread() && ultramodern::in_recv_pump()) {
+        SCARS_SCHED_TRACE("[sched] skip self-wake T%d\n", TO_PTR(OSThread, t_)->id);
+        return;
+    }
     debug_printf("[Scheduling] Adding thread %d to the running queue\n", TO_PTR(OSThread, t_)->id);
     thread_queue_insert(PASS_RDRAM running_queue, t_);
     TO_PTR(OSThread, t_)->state = OSThreadState::QUEUED;
