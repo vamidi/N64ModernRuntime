@@ -27,31 +27,6 @@ static moodycamel::BlockingConcurrentQueue<QueuedMessage> external_messages {};
 // dequeue_external_messages() delivers through do_send().
 #define guest_mq_mutex (ultramodern::guest_state_mutex())
 
-// Race probe: guest message-queue structures live in RDRAM and are mutated by
-// several native guest threads (a parked thread delivering an external message
-// runs concurrently with the thread that swapped to it). If two of them are
-// inside the delivery code at once, that is unsynchronised shared mutation.
-static std::atomic<int> scars_delivery_depth{0};
-static std::atomic<bool> scars_race_reported{false};
-
-namespace {
-struct ScarsDeliveryProbe {
-    const char* what;
-    explicit ScarsDeliveryProbe(const char* what_) : what(what_) {
-        if (scars_delivery_depth.fetch_add(1, std::memory_order_acq_rel) != 0) {
-            if (!scars_race_reported.exchange(true)) {
-                std::fprintf(stderr, "[race] concurrent delivery detected (%s)\n", what);
-            }
-        }
-    }
-    ~ScarsDeliveryProbe() { scars_delivery_depth.fetch_sub(1, std::memory_order_acq_rel); }
-};
-}
-// MessageQueueControl documents which sources retry a delivery when the target
-// queue is momentarily full (sp/dp/timer/si retry; ai/vi/pi drop). The bitset
-// used to start all-zero, so nothing ever retried and a completion could be
-// discarded while its queue was full - losing the only wake-up a blocked thread
-// was waiting for. Start from the documented defaults.
 std::bitset<32> requeue_enabled = [] {
     const ultramodern::MessageQueueControl defaults{};
     std::bitset<32> flags;
@@ -89,7 +64,6 @@ bool do_send(RDRAM_ARG PTR(OSMesgQueue) mq_, OSMesg msg, bool jam, bool block);
 
 
 void ultramodern::dequeue_external_messages(uint8_t* rdram) {
-    ScarsDeliveryProbe probe{"dequeue_external_messages"};
     QueuedMessage to_send;
     std::vector<QueuedMessage> requeued_messages{};
     while (external_messages.try_dequeue(to_send)) {
@@ -108,7 +82,6 @@ size_t scars_external_queue_size() {
 }
 
 void ultramodern::wait_for_external_message(RDRAM_ARG1) {
-    ScarsDeliveryProbe probe{"wait_for_external_message"};
     QueuedMessage to_send;
     external_messages.wait_dequeue(to_send);
     if (!do_send(PASS_RDRAM to_send.mq, to_send.mesg, to_send.jam, false) && to_send.requeue_if_blocked) {
