@@ -81,6 +81,15 @@ static void __osContGetInitData(u8* pattern, OSContStatus *data) {
 
             data[controller].type = get_controller_type(device_info.connected_device);
             data[controller].status = device_info.connected_pak != ultramodern::input::Pak::None;
+            {
+                static int logged = 0;
+                if (logged++ < 8) {
+                    std::fprintf(stderr, "[scars] cont init data: port=%d device=%d pak=%d status=%u\n",
+                                 controller, static_cast<int>(device_info.connected_device),
+                                 static_cast<int>(device_info.connected_pak),
+                                 static_cast<unsigned>(data[controller].status));
+                }
+            }
             data[controller].err_no = 0x00;
 
             *pattern |= 1 << controller;
