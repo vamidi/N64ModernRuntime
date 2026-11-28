@@ -1,5 +1,7 @@
 #include <cassert>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 
 #include "ultramodern/input.hpp"
 #include "ultramodern/ultra64.h"
@@ -214,8 +216,25 @@ s32 osMotorInit(RDRAM_ARG PTR(OSMesgQueue) mq, PTR(OSPfs) pfs_, int channel) {
     if (device_info.connected_pak == ultramodern::input::Pak::None) {
         return PFS_ERR_NOPACK;
     }
-    if (device_info.connected_pak != ultramodern::input::Pak::RumblePak) {
+    // Diagnostic: force the pre-fix behaviour (Controller Pak is not a rumble
+    // pak) so the "insert Rumble Pak" screen can be reproduced and A/B tested.
+    if (std::getenv("SCARS_FORCE_NO_RUMBLE") != nullptr) {
         return PFS_ERR_DEVICE;
+    }
+    // This port presents one emulated pak. It carries the Controller Pak file
+    // system *and* answers rumble requests, so it is also rumble-capable.
+    // Returning PFS_ERR_DEVICE for a ControllerPak made the game stop at its
+    // "IF YOU WISH TO USE THE RUMBLE PAK" screen when a cup starts.
+    if (device_info.connected_pak != ultramodern::input::Pak::RumblePak &&
+        device_info.connected_pak != ultramodern::input::Pak::ControllerPak) {
+        return PFS_ERR_DEVICE;
+    }
+    {
+        static int logged = 0;
+        if (logged++ < 8) {
+            std::fprintf(stderr, "[scars] osMotorInit: channel=%d pak=%d -> ok\n", channel,
+                         static_cast<int>(device_info.connected_pak));
+        }
     }
 
     pfs->status = PFS_MOTOR_INITIALIZED;
