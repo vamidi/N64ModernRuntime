@@ -9,6 +9,12 @@
 #include <queue>
 #include <cstring>
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <Windows.h>
+#include <timeapi.h>
+#endif
+
 #include "blockingconcurrentqueue.h"
 
 #include "ultramodern/ultra64.h"
@@ -130,6 +136,7 @@ static struct {
         OSMesg msg = (OSMesg)0;
     } dp;
     struct {
+        std::thread thread;
         PTR(OSMesgQueue) mq = NULLPTR;
         OSMesg msg = (OSMesg)0;
     } ai;
@@ -193,10 +200,16 @@ void set_dummy_vi(bool odd);
 
 
 // Sends one AI completion event per buffer the emulated AI has finished. The
-// hardware interrupt fires at the end of a buffer (~45 ms here); driving it from
-// the retrace instead added up to a full frame of latency to every submission and
-// made the game produce ~2.7x realtime.
+// hardware interrupt is not tied to the display: it fires when a buffer's
+// playback position crosses the completion point, which can fall anywhere in a
+// retrace. Polling from the VI thread therefore delayed delivery by up to a full
+// frame, and with a 45 ms buffer and an 8 ms completion lead roughly half of the
+// buffers ran dry before the guest could submit the next one. This mutex lets
+// both the AI thread and the VI pump call the function safely.
+static std::mutex ai_completion_mutex;
+
 static void send_pending_ai_completions() {
+    std::lock_guard completion_lock{ ai_completion_mutex };
     static unsigned long long last_sent = 0;
     extern void scars_guest_hw_tick();
     extern unsigned long long scars_guest_hw_ai_completions();
@@ -215,6 +228,29 @@ static void send_pending_ai_completions() {
         }
     }
 }
+
+// High-resolution pump for AI completions. Directly after a completion is
+// queued, a parked guest thread is woken by the runtime's idle loop
+// (wait_for_external_message), so the guest's audio task starts within a
+// millisecond or two instead of waiting for the next retrace.
+static void ai_thread_func() {
+    ultramodern::set_native_thread_name("AI Thread");
+    ultramodern::set_native_thread_priority(ultramodern::ThreadPriority::VeryHigh);
+#ifdef _WIN32
+    // The default Windows timer granularity is ~15.6 ms, which would recreate
+    // the very latency this thread exists to remove.
+    timeBeginPeriod(1);
+#endif
+    using namespace std::chrono_literals;
+    while (!exited) {
+        send_pending_ai_completions();
+        std::this_thread::sleep_for(1ms);
+    }
+#ifdef _WIN32
+    timeEndPeriod(1);
+#endif
+}
+
 
 void vi_thread_func() {
     ultramodern::set_native_thread_name("VI Thread");
@@ -295,9 +331,9 @@ void vi_thread_func() {
             ultramodern::dequeue_external_messages(events_context.rdram);
         }
 
-        // AI completions are sent every retrace, including before the game is
-        // "started": the audio driver begins waiting for its first completion
-        // early, and gating this on is_game_started() deadlocked the boot.
+        // AI completions are pumped by the dedicated AI thread at ~1 ms
+        // resolution. The call here is a cheap backup for the case where that
+        // thread was starved; send_pending_ai_completions() is idempotent.
         send_pending_ai_completions();
 
         if (events_callbacks.vi_callback != nullptr) {
@@ -668,11 +704,13 @@ void ultramodern::init_events(RDRAM_ARG ultramodern::renderer::WindowHandle wind
     }
 
     events_context.vi.thread = std::thread{ vi_thread_func };
+    events_context.ai.thread = std::thread{ ai_thread_func };
 }
 
 void ultramodern::join_event_threads() {
     events_context.sp.gfx_thread.join();
     events_context.vi.thread.join();
+    events_context.ai.thread.join();
 
     // Send a null RSP task to indicate that the RSP task thread should exit.
     events_context.sp_task_queue.enqueue(nullptr);

@@ -38,4 +38,6 @@ target_compile_options(ultramodern PRIVATE
 
 if (WIN32)
     add_compile_definitions(NOMINMAX)
+    # timeBeginPeriod(1) for the 1 ms AI-completion pump in events.cpp.
+    target_link_libraries(ultramodern PRIVATE winmm)
 endif()
