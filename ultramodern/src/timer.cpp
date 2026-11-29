@@ -142,7 +142,12 @@ void timer_thread(RDRAM_ARG1) {
 
 void ultramodern::init_timers(RDRAM_ARG1) {
     timer_context.thread = std::thread{ timer_thread, PASS_RDRAM1 };
+    // Horizon's newlib pthread_detach blocks under Eden (the timer thread is
+    // already running). The thread lives for the process lifetime, so leaving
+    // it joinable is safe and avoids the stall.
+#if !defined(__SWITCH__)
     timer_context.thread.detach();
+#endif
 }
 
 uint32_t ultramodern::get_speed_multiplier() {

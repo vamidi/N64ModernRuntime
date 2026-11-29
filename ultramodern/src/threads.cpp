@@ -137,6 +137,16 @@ void ultramodern::set_native_thread_priority(ThreadPriority pri) {
     //         break;
     // }
 }
+#elif defined(__SWITCH__)
+void ultramodern::set_native_thread_name(const std::string& name) {
+    // Horizon exposes no process/thread naming syscall.
+    (void)name;
+}
+
+void ultramodern::set_native_thread_priority(ThreadPriority pri) {
+    (void)pri;
+}
+
 #elif defined(__APPLE__)
 void ultramodern::set_native_thread_name(const std::string& name) {
     if (name.length() > 15) {

@@ -164,9 +164,49 @@ void protect(void* target_func, uint64_t old_flags) {
         static_cast<DWORD>(old_flags),
         &dummy_old_flags);
     (void)result;
+#elif defined(__SWITCH__)
+// Horizon has no dynamic loader, so a mod's native code cannot be loaded.
+// Data-only .nrm mods still resolve through the normal mod context.
+class recomp::mods::DynamicLibrary {
+public:
+    static constexpr std::string_view PlatformExtension = ".nrm";
+    DynamicLibrary() = default;
+    DynamicLibrary(const std::filesystem::path&) {}
+    ~DynamicLibrary() = default;
+    DynamicLibrary(const DynamicLibrary&) = delete;
+    DynamicLibrary& operator=(const DynamicLibrary&) = delete;
+    DynamicLibrary(DynamicLibrary&&) = delete;
+    DynamicLibrary& operator=(DynamicLibrary&&) = delete;
+
+    void unload() {
+    }
+
+    bool good() const {
+        return false;
+    }
+
+    template <typename T>
+    bool get_dll_symbol(T& out, const char*) const {
+        out = nullptr;
+        return false;
+    }
+
+    uint32_t get_api_version() {
+        return (uint32_t)-1;
+    }
+};
+
+void unprotect(void* target_func, uint64_t* old_flags) {
+    // Pages from the Switch compat allocator are already read/write.
+    (void)target_func;
+    *old_flags = 0;
 }
-#else
-#  include <unistd.h>
+
+void protect(void* target_func, uint64_t old_flags) {
+    (void)target_func;
+    (void)old_flags;
+}
+#else#  include <unistd.h>
 #  include <dlfcn.h>
 #  include <sys/mman.h>
 

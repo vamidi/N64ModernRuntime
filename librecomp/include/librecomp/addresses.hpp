@@ -6,10 +6,20 @@
 #include "recomp.h"
 
 namespace recomp {
+#if defined(__SWITCH__)
+    // Horizon commits memory eagerly and the applet heap cannot reserve the
+    // desktop 4 GiB address space. S.C.A.R.S reads AI_LEN inline (0xA4500004 ->
+    // RDRAM offset 0x24500000) and the KSEG1 cart alias (0xB0000000 -> offset
+    // 0x30000000), so the mapping must still cover the hardware windows even
+    // though the emulated console only has 4 MiB of RDRAM.
+    constexpr size_t mem_size = 512ULL * 1024ULL * 1024ULL;
+    constexpr size_t allocation_size = 800ULL * 1024ULL * 1024ULL;
+#else
     // 512GB (kseg0 size)
     constexpr size_t mem_size = 512ULL * 1024ULL * 1024ULL;
     // 4GB (the full address space)
     constexpr size_t allocation_size = 4096ULL * 1024ULL * 1024ULL;
+#endif
     // We need a place in rdram to hold the PI handles, so pick an address in extended rdram
     constexpr int32_t cart_handle = 0x80800000;
     constexpr int32_t drive_handle = (int32_t)(cart_handle + sizeof(OSPiHandle));
