@@ -191,6 +191,12 @@ extern "C" void osViSetEvent(RDRAM_ARG PTR(OSMesgQueue) mq_, OSMesg msg, u32 ret
 }
 
 uint64_t total_vis = 0;
+std::atomic<uint64_t> vi_count_atomic{0};
+
+// Test scripts schedule input by the game's own retrace count, not wall time.
+extern "C" uint64_t scars_vi_count() {
+    return vi_count_atomic.load(std::memory_order_relaxed);
+}
 
 
 extern std::atomic_bool exited;
@@ -289,6 +295,7 @@ void vi_thread_func() {
             //printf("Skipped % " PRId64 " frames in VI interupt thread!\n", new_total_vis - total_vis - 1);
         }
         total_vis = new_total_vis;
+        vi_count_atomic.store(total_vis, std::memory_order_relaxed);
 
         // If the game hasn't started yet, set a dummy VI mode and origin.
         if (!ultramodern::is_game_started()) {

@@ -2,6 +2,7 @@
 
 #include "helpers.hpp"
 #include <cstdio>
+#include <cstdlib>
 
 #define MAXCONTROLLERS 4
 
@@ -50,6 +51,16 @@ extern "C" void osContGetReadData_recomp(uint8_t* rdram, recomp_context* ctx) {
     OSContPad dummy_data[MAXCONTROLLERS];
 
     osContGetReadData(dummy_data);
+
+    {
+        static const bool debug = std::getenv("SCARS_INPUT_DEBUG") != nullptr;
+        static int n = 0;
+        if (debug && n++ < 20) {
+            std::fprintf(stderr, "[scars] cont api: GetReadData dummy0 button=0x%04X x=%d y=%d err=%d\n",
+                         dummy_data[0].button, dummy_data[0].stick_x, dummy_data[0].stick_y,
+                         dummy_data[0].err_no);
+        }
+    }
 
     for (int controller = 0; controller < MAXCONTROLLERS; controller++) {
         if (dummy_data[controller].err_no == 0) {
