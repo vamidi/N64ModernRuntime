@@ -12,7 +12,7 @@ namespace recomp {
     // window (32 MiB) plus the inline MMIO windows S.C.A.R.S reads directly -
     // AI_LEN at 0xA4500004 (offset 0x24500000) and the KSEG1 cart alias at
     // 0xB0000000 (offset 0x30000000).
-    constexpr size_t mem_size = 32ULL * 1024ULL * 1024ULL;
+    constexpr size_t mem_size = 64ULL * 1024ULL * 1024ULL;
     constexpr size_t allocation_size = 800ULL * 1024ULL * 1024ULL;
 #else
     // 512GB (kseg0 size)

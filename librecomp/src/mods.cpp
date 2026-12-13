@@ -164,6 +164,8 @@ void protect(void* target_func, uint64_t old_flags) {
         static_cast<DWORD>(old_flags),
         &dummy_old_flags);
     (void)result;
+}
+
 #elif defined(__SWITCH__)
 // Horizon has no dynamic loader, so a mod's native code cannot be loaded.
 // Data-only .nrm mods still resolve through the normal mod context.
@@ -206,7 +208,8 @@ void protect(void* target_func, uint64_t old_flags) {
     (void)target_func;
     (void)old_flags;
 }
-#else#  include <unistd.h>
+#else
+#  include <unistd.h>
 #  include <dlfcn.h>
 #  include <sys/mman.h>
 
